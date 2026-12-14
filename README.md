@@ -15,6 +15,19 @@ go get github.com/hwcer/pubsub/redis
 go get github.com/hwcer/pubsub/cosnet
 ```
 
+## cosnet 长连接上的请求与响应
+
+TCP 传输可在订阅连接上注册独立的 JSON 路由。服务端在 Start 前调用
+`Register(path string, handler func(json.RawMessage) (any, error)) error`，客户端调用
+`Call(ctx, path, args, &reply)`。使用小写绝对路径，保留 `/pubsub` 前缀。
+这两个方法只属于 cosnet 传输层，核心 Transport 接口不变。
+
+- 自定义路由需自行鉴权，ReadOnly 仅过滤发布事件。handler 在收包协程上执行，
+  只做短操作，不能保留入参切片。客户端不要在收包回调里同步等待 Call。
+- 异步启动时在 cosgo 启动阶段同步调用客户端 Prepare 注册事件，再异步 Start 拨号。
+- 默认等待 3 秒，可通过 context 设置期限。连接断开会结束等待，超时也可能已经执行，
+  需要重试的写操作由业务设计幂等键。使用默认的原路确认包设置。
+
 ## 快速开始
 
 ### 本地事件总线

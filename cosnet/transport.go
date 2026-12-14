@@ -153,6 +153,8 @@ func shouldSendToSocket(socket *cosnet.Socket, topic string) bool {
 
 // ClientTransport 客户端传输层，连接到服务器并同步订阅
 type ClientTransport struct {
+	rpc      rpcClient
+	prepare  func() error
 	address  string
 	sockets  *cosnet.Sockets
 	receiver func(topic string, data []byte)
@@ -161,7 +163,9 @@ type ClientTransport struct {
 }
 
 func Connect(address string) *ClientTransport {
-	return &ClientTransport{address: address, sockets: cosnet.New()}
+	t := &ClientTransport{address: address, sockets: cosnet.New()}
+	t.prepare = sync.OnceValue(t.initSockets)
+	return t
 }
 
 // Options 返回底层 cosnet 配置，必须在 Start 之前修改。
@@ -173,6 +177,22 @@ func (t *ClientTransport) Options() *cosnet.Config {
 
 func (t *ClientTransport) Start(receiver func(string, []byte)) error {
 	t.receiver = receiver
+	if err := t.Prepare(); err != nil {
+		return err
+	}
+	_, err := t.sockets.Connect(t.address)
+	return err
+}
+
+// Prepare 在启动阶段同步注册路由和生命周期钩子。异步 Start 的使用方应在
+// cosgo 封板前调用本方法。拨号和重连仍由 Start 负责。
+func (t *ClientTransport) Prepare() error {
+	return t.prepare()
+}
+
+func (t *ClientTransport) initSockets() error {
+	t.sockets.On(cosnet.EventTypeMessage, t.rpc.confirm)
+	t.sockets.On(cosnet.EventTypeDisconnect, t.rpc.disconnect)
 	handler := t.sockets.Handler()
 	handler.SetSerialize(serialize)
 	t.sockets.On(cosnet.EventTypeConnected, func(socket *cosnet.Socket, _ any) {
@@ -185,6 +205,7 @@ func (t *ClientTransport) Start(receiver func(string, []byte)) error {
 		//不能用 Type() 做判断：首次连接时 address 尚未赋值（Connect 在 Create 之后才设），
 		//重连时已有值，两次返回的类型不同，会导致重连后订阅丢失、连上却收不到任何消息。
 		t.syncSubscriptions(socket)
+		t.rpc.connected(socket)
 	})
 	//空闲连接会被 cosnet 的心跳判死：KeepAlive 只在收包时触发，而守护协程每
 	//Options.Heartbeat 秒累加一次，超过 SocketConnectTime 即断开。事件总线平时无流量，
@@ -192,8 +213,7 @@ func (t *ClientTransport) Start(receiver func(string, []byte)) error {
 	t.sockets.On(cosnet.EventTypeHeartbeat, func(socket *cosnet.Socket, _ any) {
 		_ = socket.Send(message.Flag(0), 0, pathPing, pingReq{})
 	})
-	_ = t.sockets.Register(&clientHandler{transport: t}, basePath, "%m")
-	if _, err := t.sockets.Connect(t.address); err != nil {
+	if err := t.sockets.Register(&clientHandler{transport: t}, basePath, "%m"); err != nil {
 		return err
 	}
 	return t.sockets.Start()
@@ -202,6 +222,7 @@ func (t *ClientTransport) Start(receiver func(string, []byte)) error {
 // Close 关闭连接。必须真正关掉 sockets：客户端开了无限重连时，
 // 只是丢掉引用会让重连协程一直转下去，进程退不掉。
 func (t *ClientTransport) Close() error {
+	t.rpc.disconnect(nil, nil)
 	t.sockets.Close()
 	return nil
 }
